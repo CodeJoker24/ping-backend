@@ -153,7 +153,7 @@ app.use("/api/auth", require("./routes/auth_routes"));
 app.use("/api/users", require("./routes/user_routes")(supabase));
 app.use("/api/channels", require("./routes/channel_routes")(supabase, io));
 app.use("/api/groups", require("./routes/group_routes")(supabase, io));
-app.use("/api/friends", require("./routes/friend_routes")(supabase));
+app.use("/api/friends", require("./routes/friend_routes")(supabase, io));
 app.use("/api/messages", require("./routes/message_routes")(supabase));
 
 

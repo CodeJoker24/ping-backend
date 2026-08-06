@@ -1,8 +1,10 @@
 const express = require("express");
-const router = express.Router(); // <-- THIS WAS MISSING AT THE TOP
+const router = express.Router();
 
-module.exports = (supabase) => {
-  // Fetch user friends/contacts
+
+module.exports = (supabase, io) => {
+
+ 
   router.get("/:userId", async (req, res) => {
     try {
       const { userId } = req.params;
@@ -14,7 +16,7 @@ module.exports = (supabase) => {
 
       if (error) throw error;
 
-      // Extract unique friends
+      
       const friendsMap = new Map();
       data.forEach((row) => {
         const f = row.user_id === userId ? row.friend : row.user;
@@ -30,7 +32,7 @@ module.exports = (supabase) => {
     }
   });
 
-  // Add a friend
+ 
   router.post("/add", async (req, res) => {
     try {
       const { userId, friendId } = req.body;
@@ -45,6 +47,12 @@ module.exports = (supabase) => {
       if (error) {
         if (error.code === '23505') return res.status(400).json({ message: "Already in contacts." });
         throw error;
+      }
+
+      
+      if (io) {
+        io.to(userId).emit("friend_added");
+        io.to(friendId).emit("friend_added");
       }
 
       return res.status(201).json({ message: "Friend added successfully." });

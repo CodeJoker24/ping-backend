@@ -2,19 +2,29 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { Resend } = require('resend');
+const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
-
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_ANON_KEY
 );
 
-
-const resend = new Resend(process.env.RESEND_API_KEY);
 const JWT_SECRET = process.env.JWT_SECRET;
 
+
+const transporter = nodemailer.createTransport({
+  host: 'smtp.gmail.com',
+  port: 465,
+  secure: true, 
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+  tls: {
+    rejectUnauthorized: false,
+  },
+});
 
 router.post('/forgot-password', async (req, res) => {
   try {
@@ -24,19 +34,17 @@ router.post('/forgot-password', async (req, res) => {
       return res.status(400).json({ message: 'Email is required.' });
     }
 
-
-    const { data: user, error: fetchError } = await supabase
+    const { data: user } = await supabase
       .from('users')
       .select('id, email, username')
       .eq('email', email)
       .maybeSingle();
 
-    if (fetchError || !user) {
+    if (!user) {
       return res.status(200).json({
         message: `If an account with ${email} exists, a reset link has been sent.`,
       });
     }
-
 
     const resetToken = jwt.sign(
       { id: user.id, type: 'password_reset' },
@@ -46,9 +54,8 @@ router.post('/forgot-password', async (req, res) => {
 
     const resetLink = `${clientUrl || 'http://localhost:5173'}/reset-password#access_token=${resetToken}`;
 
-   
-    await resend.emails.send({
-      from: 'Ping App <onboarding@resend.dev>',
+    await transporter.sendMail({
+      from: `"Ping App" <${process.env.EMAIL_USER}>`,
       to: user.email,
       subject: 'Reset Your Password - Ping',
       html: `
@@ -63,9 +70,6 @@ router.post('/forgot-password', async (req, res) => {
               Reset Password
             </a>
           </div>
-          <p style="font-size: 12px; color: #64748b; text-align: center;">
-            If you didn't request this, you can safely ignore this email.
-          </p>
         </div>
       `,
     });
@@ -79,45 +83,5 @@ router.post('/forgot-password', async (req, res) => {
   }
 });
 
-
-router.post('/reset-password', async (req, res) => {
-  try {
-    const { accessToken, newPassword } = req.body;
-
-    if (!accessToken || !newPassword) {
-      return res.status(400).json({ message: 'Access token and new password are required.' });
-    }
-
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters long.' });
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(accessToken, JWT_SECRET);
-    } catch (err) {
-      return res.status(400).json({ message: 'Invalid or expired password reset link.' });
-    }
-
-    if (decoded.type !== 'password_reset') {
-      return res.status(400).json({ message: 'Invalid reset token format.' });
-    }
-
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
-
-    const { error: updateError } = await supabase
-      .from('users')
-      .update({ password_hash: hashedPassword })
-      .eq('id', decoded.id);
-
-    if (updateError) throw updateError;
-
-    return res.status(200).json({ message: 'Password updated successfully!' });
-  } catch (error) {
-    console.error('Reset Password Error:', error.message);
-    return res.status(500).json({ message: 'Failed to update password.' });
-  }
-});
 
 module.exports = router;

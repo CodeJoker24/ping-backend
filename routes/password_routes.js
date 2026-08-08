@@ -2,24 +2,18 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const nodemailer = require('nodemailer');
+const { Resend } = require('resend');
 const { createClient } = require('@supabase/supabase-js');
+
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_ANON_KEY
 );
 
+
+const resend = new Resend(process.env.RESEND_API_KEY);
 const JWT_SECRET = process.env.JWT_SECRET;
-
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
-});
 
 
 router.post('/forgot-password', async (req, res) => {
@@ -29,6 +23,7 @@ router.post('/forgot-password', async (req, res) => {
     if (!email) {
       return res.status(400).json({ message: 'Email is required.' });
     }
+
 
     const { data: user, error: fetchError } = await supabase
       .from('users')
@@ -42,6 +37,7 @@ router.post('/forgot-password', async (req, res) => {
       });
     }
 
+
     const resetToken = jwt.sign(
       { id: user.id, type: 'password_reset' },
       JWT_SECRET,
@@ -50,8 +46,9 @@ router.post('/forgot-password', async (req, res) => {
 
     const resetLink = `${clientUrl || 'http://localhost:5173'}/reset-password#access_token=${resetToken}`;
 
-    await transporter.sendMail({
-      from: `"Ping App" <${process.env.EMAIL_USER}>`,
+   
+    await resend.emails.send({
+      from: 'Ping App <onboarding@resend.dev>',
       to: user.email,
       subject: 'Reset Your Password - Ping',
       html: `
@@ -59,7 +56,7 @@ router.post('/forgot-password', async (req, res) => {
           <h2 style="color: #818cf8; margin-top: 0;">Password Reset Request</h2>
           <p style="font-size: 14px; color: #94a3b8; line-height: 1.5;">
             Hi <strong>${user.username || 'there'}</strong>,<br/><br/>
-            You requested to reset your password. Click the button below to set a new password. This link is valid for <strong>15 minutes</strong>.
+            You requested to reset your password. Click the button below to set a new password. This link is valid for 15 minutes.
           </p>
           <div style="text-align: center; margin: 30px 0;">
             <a href="${resetLink}" style="background-color: #6366f1; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 10px; font-weight: bold; display: inline-block;">

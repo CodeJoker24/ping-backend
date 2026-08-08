@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const nodemailer = require('nodemailer');
 const { createClient } = require('@supabase/supabase-js');
 
 const supabase = createClient(
@@ -9,8 +10,17 @@ const supabase = createClient(
   process.env.SUPABASE_ANON_KEY
 );
 
-
 const JWT_SECRET = process.env.JWT_SECRET;
+
+
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
+
 
 router.post('/forgot-password', async (req, res) => {
   try {
@@ -20,15 +30,13 @@ router.post('/forgot-password', async (req, res) => {
       return res.status(400).json({ message: 'Email is required.' });
     }
 
-
     const { data: user, error: fetchError } = await supabase
       .from('users')
-      .select('id, email')
+      .select('id, email, username')
       .eq('email', email)
       .maybeSingle();
 
     if (fetchError || !user) {
-   
       return res.status(200).json({
         message: `If an account with ${email} exists, a reset link has been sent.`,
       });
@@ -40,18 +48,37 @@ router.post('/forgot-password', async (req, res) => {
       { expiresIn: '15m' }
     );
 
- 
     const resetLink = `${clientUrl || 'http://localhost:5173'}/reset-password#access_token=${resetToken}`;
 
-    console.log(`Password reset link for ${email}: ${resetLink}`);
+    await transporter.sendMail({
+      from: `"Ping App" <${process.env.EMAIL_USER}>`,
+      to: user.email,
+      subject: 'Reset Your Password - Ping',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; background-color: #0f172a; color: #f8fafc; padding: 30px; border-radius: 16px;">
+          <h2 style="color: #818cf8; margin-top: 0;">Password Reset Request</h2>
+          <p style="font-size: 14px; color: #94a3b8; line-height: 1.5;">
+            Hi <strong>${user.username || 'there'}</strong>,<br/><br/>
+            You requested to reset your password. Click the button below to set a new password. This link is valid for <strong>15 minutes</strong>.
+          </p>
+          <div style="text-align: center; margin: 30px 0;">
+            <a href="${resetLink}" style="background-color: #6366f1; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 10px; font-weight: bold; display: inline-block;">
+              Reset Password
+            </a>
+          </div>
+          <p style="font-size: 12px; color: #64748b; text-align: center;">
+            If you didn't request this, you can safely ignore this email.
+          </p>
+        </div>
+      `,
+    });
 
     return res.status(200).json({
       message: `A password reset link has been sent to ${email}.`,
-      resetLink, 
     });
   } catch (error) {
-    console.error('Forgot Password Error:', error.message);
-    return res.status(500).json({ message: 'Failed to process password reset request.' });
+    console.error('Forgot Password Email Error:', error);
+    return res.status(500).json({ message: 'Failed to send password reset email.' });
   }
 });
 
@@ -68,7 +95,6 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ message: 'Password must be at least 6 characters long.' });
     }
 
-
     let decoded;
     try {
       decoded = jwt.verify(accessToken, JWT_SECRET);
@@ -83,15 +109,12 @@ router.post('/reset-password', async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    
     const { error: updateError } = await supabase
       .from('users')
       .update({ password_hash: hashedPassword })
       .eq('id', decoded.id);
 
-    if (updateError) {
-      throw updateError;
-    }
+    if (updateError) throw updateError;
 
     return res.status(200).json({ message: 'Password updated successfully!' });
   } catch (error) {

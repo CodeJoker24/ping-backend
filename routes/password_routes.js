@@ -2,10 +2,14 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const Brevo = require('@getbrevo/brevo');
+const {
+  TransactionalEmailsApi,
+  SendSmtpEmail,
+  TransactionalEmailsApiApiKeys,
+} = require('@getbrevo/brevo');
 const { createClient } = require('@supabase/supabase-js');
 
-
+// Initialize Supabase
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_ANON_KEY
@@ -13,12 +17,16 @@ const supabase = createClient(
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
+// Configure Brevo API Client (HTTPS-based, Port 443 — never blocked by Render)
+const apiInstance = new TransactionalEmailsApi();
+apiInstance.setApiKey(
+  TransactionalEmailsApiApiKeys.apiKey,
+  process.env.BREVO_API_KEY
+);
 
-const apiInstance = new Brevo.TransactionalEmailsApi();
-const apiKey = apiInstance.authentications['apiKey'];
-apiKey.apiKey = process.env.BREVO_API_KEY;
-
-
+// =============================================================
+// POST /api/password/forgot-password - Send Reset Email via Brevo API
+// =============================================================
 router.post('/forgot-password', async (req, res) => {
   try {
     const { email, clientUrl } = req.body;
@@ -27,6 +35,7 @@ router.post('/forgot-password', async (req, res) => {
       return res.status(400).json({ message: 'Email is required.' });
     }
 
+    // Check if user exists in Supabase
     const { data: user, error: fetchError } = await supabase
       .from('users')
       .select('id, email, username')
@@ -39,7 +48,7 @@ router.post('/forgot-password', async (req, res) => {
       });
     }
 
-
+    // Generate 15-minute reset token
     const resetToken = jwt.sign(
       { id: user.id, type: 'password_reset' },
       JWT_SECRET,
@@ -48,8 +57,8 @@ router.post('/forgot-password', async (req, res) => {
 
     const resetLink = `${clientUrl || 'http://localhost:5173'}/reset-password#access_token=${resetToken}`;
 
-   
-    const sendSmtpEmail = new Brevo.SendSmtpEmail();
+    // Construct Brevo Email Payload
+    const sendSmtpEmail = new SendSmtpEmail();
     sendSmtpEmail.subject = 'Reset Your Password - Ping';
     sendSmtpEmail.sender = {
       name: 'Ping App',
@@ -74,6 +83,7 @@ router.post('/forgot-password', async (req, res) => {
       </div>
     `;
 
+    // Send email using Brevo's HTTPS API
     await apiInstance.sendTransacEmail(sendSmtpEmail);
 
     return res.status(200).json({
@@ -85,7 +95,9 @@ router.post('/forgot-password', async (req, res) => {
   }
 });
 
-
+// =============================================================
+// POST /api/password/reset-password - Update User Password
+// =============================================================
 router.post('/reset-password', async (req, res) => {
   try {
     const { accessToken, newPassword } = req.body;

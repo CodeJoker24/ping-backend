@@ -2,56 +2,126 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { createClient } = require('@supabase/supabase-js');
-
-// Initialize Supabase
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_ANON_KEY
-);
+const crypto = require('crypto');
+const supabase = require('../lib/db');
+const { validateForgotPassword, validateResetPassword } = require('../middleware/validate');
+const logger = require('../lib/logger');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
-// =============================================================
-// POST /api/password/forgot-password - Send Reset Email via Brevo REST API
-// =============================================================
-router.post('/forgot-password', async (req, res) => {
-  try {
-    const { email, clientUrl } = req.body;
+function sha256(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
 
-    if (!email) {
-      return res.status(400).json({ message: 'Email is required.' });
+function getClientResetBaseUrl(clientUrl) {
+  // Only allow http/https URLs; fall back to localhost dev URL.
+  const fallback = 'http://localhost:5173';
+  if (typeof clientUrl !== 'string' || !clientUrl.trim()) return fallback;
+  try {
+    const url = new URL(clientUrl.trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return fallback;
+    // Use origin only to avoid open-redirect style abuse in emails.
+    return url.origin;
+  } catch {
+    return fallback;
+  }
+}
+
+async function recordResetToken(userId, token) {
+  // Store only a hash of the token. This makes the token single-use when the
+  // password_reset_tokens table exists (see schema.sql). If the table is not
+  // present yet, we log and continue so password reset still works.
+  try {
+    const tokenHash = sha256(token);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const { error } = await supabase
+      .from('password_reset_tokens')
+      .insert([{ user_id: userId, token_hash: tokenHash, expires_at: expiresAt }]);
+    if (error) throw error;
+  } catch (err) {
+    // Missing table or insert issue should not leak account existence.
+    logger.warn('Password reset token was not recorded (table may be missing)', { error: err.message });
+  }
+}
+
+async function consumeResetToken(userId, token) {
+  // Returns true if token is acceptable. If table doesn't exist, we accept the
+  // JWT-based token (backwards compatible) but still require valid JWT type/exp.
+  try {
+    const tokenHash = sha256(token);
+    const nowIso = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('password_reset_tokens')
+      .select('id, used_at, expires_at')
+      .eq('user_id', userId)
+      .eq('token_hash', tokenHash)
+      .maybeSingle();
+
+    if (error) {
+      // Table missing or unavailable: fall back to JWT-only validation.
+      logger.warn('Password reset token store unavailable; falling back to JWT-only validation', { error: error.message });
+      return { ok: true, mode: 'jwt-only' };
     }
 
-    // Check if user exists in Supabase
+    if (!data) return { ok: false, reason: 'not-found' };
+    if (data.used_at) return { ok: false, reason: 'used' };
+    if (data.expires_at && new Date(data.expires_at).getTime() < Date.now()) return { ok: false, reason: 'expired' };
+
+    const { error: updateError } = await supabase
+      .from('password_reset_tokens')
+      .update({ used_at: nowIso })
+      .eq('id', data.id)
+      .is('used_at', null);
+
+    if (updateError) throw updateError;
+    return { ok: true, mode: 'single-use' };
+  } catch (err) {
+    logger.warn('Password reset token consume failed; falling back to JWT-only validation', { error: err.message });
+    return { ok: true, mode: 'jwt-only' };
+  }
+}
+
+// POST /api/password/forgot-password - Send Reset Email via Brevo REST API
+router.post('/forgot-password', validateForgotPassword, async (req, res, next) => {
+  try {
+    const email = String(req.body.email).trim().toLowerCase();
+    const clientUrl = req.body.clientUrl;
+
     const { data: user, error: fetchError } = await supabase
       .from('users')
       .select('id, email, username')
       .eq('email', email)
       .maybeSingle();
 
-    if (fetchError || !user) {
-      return res.status(200).json({
-        message: `If an account with ${email} exists, a reset link has been sent.`,
-      });
-    }
+    if (fetchError) throw fetchError;
 
-    // Generate 15-minute reset token
+    // Always return the same generic message to avoid account enumeration.
+    const genericMessage = { message: `If an account with ${email} exists, a reset link has been sent.` };
+    if (!user) return res.status(200).json(genericMessage);
+
     const resetToken = jwt.sign(
       { id: user.id, type: 'password_reset' },
       JWT_SECRET,
       { expiresIn: '15m' }
     );
 
-    const resetLink = `${clientUrl || 'http://localhost:5173'}/reset-password#access_token=${resetToken}`;
+    await recordResetToken(user.id, resetToken);
 
-    // Send email using native fetch to Brevo's REST API endpoint
+    const baseUrl = getClientResetBaseUrl(clientUrl);
+    const resetLink = `${baseUrl}/reset-password#access_token=${encodeURIComponent(resetToken)}`;
+
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) {
+      logger.error('BREVO_API_KEY is not configured; cannot send password reset email');
+      return res.status(500).json({ message: 'Password reset email is not configured.' });
+    }
+
     const response = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
         'accept': 'application/json',
         'content-type': 'application/json',
-        'api-key': process.env.BREVO_API_KEY,
+        'api-key': apiKey,
       },
       body: JSON.stringify({
         sender: {
@@ -81,34 +151,22 @@ router.post('/forgot-password', async (req, res) => {
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('Brevo API Error Details:', errorData);
-      throw new Error(`Brevo HTTP error! status: ${response.status}`);
+      const errorData = await response.json().catch(() => ({}));
+      logger.error('Brevo API error while sending password reset email', { status: response.status, error: errorData });
+      return res.status(500).json({ message: 'Failed to send password reset email.' });
     }
 
-    return res.status(200).json({
-      message: `A password reset link has been sent to ${email}.`,
-    });
+    return res.status(200).json(genericMessage);
   } catch (error) {
-    console.error('Forgot Password Email Error:', error);
-    return res.status(500).json({ message: 'Failed to send password reset email.' });
+    logger.error('Forgot password error', error);
+    return next(error);
   }
 });
 
-// =============================================================
 // POST /api/password/reset-password - Update User Password
-// =============================================================
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', validateResetPassword, async (req, res, next) => {
   try {
     const { accessToken, newPassword } = req.body;
-
-    if (!accessToken || !newPassword) {
-      return res.status(400).json({ message: 'Access token and new password are required.' });
-    }
-
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters long.' });
-    }
 
     let decoded;
     try {
@@ -117,12 +175,17 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ message: 'Invalid or expired password reset link.' });
     }
 
-    if (decoded.type !== 'password_reset') {
-      return res.status(400).json({ message: 'Invalid reset token format.' });
+    if (decoded.type !== 'password_reset' || !decoded.id) {
+      return res.status(400).json({ message: 'Invalid reset token.' });
+    }
+
+    const consumeResult = await consumeResetToken(decoded.id, accessToken);
+    if (!consumeResult.ok) {
+      return res.status(400).json({ message: 'Invalid or expired password reset link.' });
     }
 
     const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
+    const hashedPassword = await bcrypt.hash(String(newPassword), salt);
 
     const { error: updateError } = await supabase
       .from('users')
@@ -133,8 +196,8 @@ router.post('/reset-password', async (req, res) => {
 
     return res.status(200).json({ message: 'Password updated successfully!' });
   } catch (error) {
-    console.error('Reset Password Error:', error.message);
-    return res.status(500).json({ message: 'Failed to update password.' });
+    logger.error('Reset password error', error);
+    return next(error);
   }
 });
 

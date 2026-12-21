@@ -2,28 +2,24 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { createClient } = require('@supabase/supabase-js');
+const supabase = require('../lib/db');
+const { validateRegister, validateLogin } = require('../middleware/validate');
+const logger = require('../lib/logger');
 
-// 1. Initialize Supabase Client
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_ANON_KEY
-);
+function signAuthToken(user) {
+  return jwt.sign(
+    { id: user.id, username: user.username, email: user.email, type: 'auth' },
+    process.env.JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+}
 
-// 2. JWT Secret
-const JWT_SECRET = process.env.JWT_SECRET;
-
-// =============================================================
 // POST /api/auth/register - Register a new user
-// =============================================================
-router.post('/register', async (req, res) => {
+router.post('/register', validateRegister, async (req, res, next) => {
   try {
-    const { username, email, password } = req.body;
-
-    // Validate input fields
-    if (!username || !email || !password) {
-      return res.status(400).json({ message: 'All fields (username, email, password) are required.' });
-    }
+    const username = String(req.body.username).trim();
+    const email = String(req.body.email).trim().toLowerCase();
+    const password = String(req.body.password);
 
     // Check for existing user by email or username
     const { data: existingUser, error: checkError } = await supabase
@@ -32,31 +28,23 @@ router.post('/register', async (req, res) => {
       .or(`email.eq.${email},username.eq.${username}`)
       .maybeSingle();
 
+    if (checkError) throw checkError;
     if (existingUser) {
       return res.status(400).json({ message: 'Username or Email is already registered.' });
     }
 
-    // Hash the plain-text password
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // Insert user into Supabase using password_hash column
     const { data: newUser, error: insertError } = await supabase
       .from('users')
       .insert([{ username, email, password_hash: hashedPassword }])
       .select('id, username, email')
       .single();
 
-    if (insertError) {
-      throw insertError;
-    }
+    if (insertError) throw insertError;
 
-    // Sign JWT token
-    const token = jwt.sign(
-      { id: newUser.id, username: newUser.username },
-      JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const token = signAuthToken(newUser);
 
     return res.status(201).json({
       message: 'User registered successfully!',
@@ -64,46 +52,34 @@ router.post('/register', async (req, res) => {
       user: newUser,
     });
   } catch (error) {
-    console.error('Registration Error:', error.message);
-    return res.status(500).json({ message: 'Internal server error during registration.' });
+    logger.error('Registration error', error);
+    return next(error);
   }
 });
 
-// =============================================================
 // POST /api/auth/login - Log in an existing user
-// =============================================================
-router.post('/login', async (req, res) => {
+router.post('/login', validateLogin, async (req, res, next) => {
   try {
-    const { email, password } = req.body;
+    const email = String(req.body.email).trim().toLowerCase();
+    const password = String(req.body.password);
 
-    // Validate inputs
-    if (!email || !password) {
-      return res.status(400).json({ message: 'Email and password are required.' });
-    }
-
-    // Fetch user from Supabase
     const { data: user, error: fetchError } = await supabase
       .from('users')
-      .select('*')
+      .select('id, username, email, password_hash')
       .eq('email', email)
       .maybeSingle();
 
-    if (fetchError || !user) {
+    if (fetchError) throw fetchError;
+    if (!user || !user.password_hash) {
       return res.status(400).json({ message: 'Invalid email or password.' });
     }
 
-    // Compare raw password against stored password_hash
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
     if (!isPasswordValid) {
       return res.status(400).json({ message: 'Invalid email or password.' });
     }
 
-    // Sign JWT token
-    const token = jwt.sign(
-      { id: user.id, username: user.username },
-      JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const token = signAuthToken(user);
 
     return res.status(200).json({
       message: 'Login successful!',
@@ -115,8 +91,8 @@ router.post('/login', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Login Error:', error.message);
-    return res.status(500).json({ message: 'Internal server error during login.' });
+    logger.error('Login error', error);
+    return next(error);
   }
 });
 

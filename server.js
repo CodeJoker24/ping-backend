@@ -28,11 +28,37 @@ if (!supabase) {
   process.exit(1);
 }
 
-if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+// Diagnostic only: never log the key itself, just what kind of key it looks like.
+// Catches the common mistake of pasting the publishable/anon key into this slot.
+function serviceKeyKind(key) {
+  if (!key) return 'missing';
+  if (key.startsWith('sb_secret_')) return 'secret';
+  if (key.startsWith('sb_publishable_')) return 'publishable';
+  if (key.startsWith('eyJ')) {
+    try {
+      const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8'));
+      return payload.role === 'service_role' ? 'secret' : `jwt-${payload.role || 'unknown'}`;
+    } catch {
+      return 'jwt-unknown';
+    }
+  }
+  return 'unknown';
+}
+
+const serviceKeyKindValue = serviceKeyKind(process.env.SUPABASE_SERVICE_ROLE_KEY);
+if (serviceKeyKindValue === 'missing') {
   logger.warn('SUPABASE_SERVICE_ROLE_KEY is not set; RLS policies may block backend DB access. Set it in production.');
+} else {
+  logger.info('Supabase server key check', { kind: serviceKeyKindValue });
+  if (serviceKeyKindValue !== 'secret') {
+    logger.error('SUPABASE_SERVICE_ROLE_KEY is NOT a service/secret key. Writes will fail with RLS errors (42501).');
+  }
 }
 
 const app = express();
+// Render (and most PaaS hosts) terminate TLS at a single trusted reverse proxy.
+// Without this, express-rate-limit rejects X-Forwarded-For and cannot see client IPs.
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 // ---------------------------

@@ -57,6 +57,62 @@ async function ensureDmRoomExists(supabase, roomId, userA, userB) {
   }
 }
 
+function escapeIlike(value) {
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Build the set of rooms a user is allowed to search in.
+ * Returns Map<roomId, { name, type }>. Nothing here trusts a client-supplied id:
+ * membership is always derived from the authenticated user id.
+ */
+async function getSearchableRooms(supabase, userId) {
+  const rooms = new Map();
+
+  const [channelRows, groupRows, memberRows, friendRows] = await Promise.all([
+    supabase.from('channel_members').select('channel_id').eq('user_id', userId),
+    supabase.from('group_members').select('group_id').eq('user_id', userId),
+    supabase.from('room_members').select('room_id').eq('user_id', userId),
+    supabase.from('friends').select('user_id, friend_id').or(`user_id.eq.${userId},friend_id.eq.${userId}`),
+  ]);
+
+  const channelIds = (channelRows.data || []).map((r) => r.channel_id).filter(Boolean);
+  if (channelIds.length) {
+    const { data } = await supabase.from('channels').select('id, name').in('id', channelIds);
+    (data || []).forEach((ch) => rooms.set(ch.name, { name: ch.name, type: 'channel' }));
+  }
+
+  const groupIds = (groupRows.data || []).map((r) => r.group_id).filter(Boolean);
+  if (groupIds.length) {
+    const { data } = await supabase.from('groups').select('id, name').in('id', groupIds);
+    (data || []).forEach((grp) => rooms.set(grp.id, { name: grp.name || grp.id, type: 'group' }));
+  }
+
+  const genericIds = (memberRows.data || []).map((r) => r.room_id).filter(Boolean);
+  if (genericIds.length) {
+    const { data } = await supabase.from('rooms').select('id, name, type').in('id', genericIds);
+    (data || []).forEach((room) => rooms.set(room.id, {
+      name: room.name || room.id,
+      type: room.type || 'room',
+    }));
+  }
+
+  const otherUserIds = new Set();
+  (friendRows.data || []).forEach((row) => {
+    const other = row.user_id === userId ? row.friend_id : row.user_id;
+    if (other && other !== userId) otherUserIds.add(other);
+  });
+  if (otherUserIds.size) {
+    const { data } = await supabase.from('users').select('id, username').in('id', Array.from(otherUserIds));
+    (data || []).forEach((user) => {
+      const roomId = [userId, user.id].sort().join('_');
+      rooms.set(roomId, { name: `@${user.username || user.id}`, type: 'dm' });
+    });
+  }
+
+  return rooms;
+}
+
 async function ensureRoomMembership(supabase, roomId, userId) {
   // Returns { ok, status, message, roomType }.
   if (!roomId || typeof roomId !== 'string') {
@@ -133,30 +189,43 @@ async function ensureRoomMembership(supabase, roomId, userId) {
 
 module.exports = (supabase) => {
   // GET /api/messages/search?q=&roomId= (must be before /:roomId)
+  // roomId is optional. When omitted, search is scoped to rooms the authenticated
+  // user belongs to (channels, groups, DMs and generic rooms) — never a raw
+  // cross-room query.
   router.get('/search', validateSearchQuery, async (req, res, next) => {
     try {
       const userId = req.user.id;
       const q = String(req.query.q).trim();
-      const roomId = typeof req.query.roomId === 'string' ? req.query.roomId : null;
+      const roomId = typeof req.query.roomId === 'string' && req.query.roomId.trim()
+        ? req.query.roomId.trim()
+        : null;
       const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 50);
 
-      if (!roomId) {
-        // For safety/simplicity require roomId so we don't leak cross-room messages.
-        return res.status(400).json({ message: 'roomId is required for search.' });
+      let allowedRooms;
+      if (roomId) {
+        const access = await ensureRoomMembership(supabase, roomId, userId);
+        if (!access.ok) return res.status(access.status).json({ message: access.message });
+        const canonical = access.canonicalRoomId || roomId;
+        allowedRooms = new Map([[canonical, { name: roomId, type: access.roomType || 'room' }]]);
+      } else {
+        allowedRooms = await getSearchableRooms(supabase, userId);
+        if (allowedRooms.size === 0) return res.json([]);
       }
-
-      const access = await ensureRoomMembership(supabase, roomId, userId);
-      if (!access.ok) return res.status(access.status).json({ message: access.message });
 
       const { data, error } = await supabase
         .from('messages')
         .select('*, sender:users(id, username), reactions(*)')
-        .eq('room_id', access.canonicalRoomId || roomId)
-        .ilike('content', `%${q}%`)
+        .in('room_id', Array.from(allowedRooms.keys()))
+        .ilike('content', `%${escapeIlike(q)}%`)
         .order('created_at', { ascending: false })
         .limit(limit);
       if (error) throw error;
-      return res.json(data || []);
+
+      const results = (data || []).map((msg) => {
+        const meta = allowedRooms.get(msg.room_id) || { name: msg.room_id, type: 'room' };
+        return { ...msg, roomName: meta.name, roomType: meta.type };
+      });
+      return res.json(results);
     } catch (err) {
       return next(err);
     }
@@ -198,4 +267,4 @@ module.exports = (supabase) => {
 };
 
 // Export helpers for server/socket use.
-module.exports._helpers = { parseDmRoomId, ensureRoomMembership, ensureDmRoomExists, getChannelByRoomId };
+module.exports._helpers = { parseDmRoomId, ensureRoomMembership, ensureDmRoomExists, getChannelByRoomId, getSearchableRooms };
